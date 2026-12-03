@@ -633,18 +633,29 @@ public class MethodCallHandlerImpl implements MethodCallHandler, StateProvider {
         String tone = call.argument("tone");
         int duration = call.argument("duration");
         int gap = call.argument("gap");
+        String rtpSenderId = call.argument("rtpSenderId");
         PeerConnection peerConnection = getPeerConnection(peerConnectionId);
         if (peerConnection != null) {
+          // The sender the caller names, whether or not it carries a track: a sender whose
+          // track was replaced with null still sends RTP and can carry telephone events.
+          // getSenders() disposes the senders it returned before, so it is called once here.
           RtpSender audioSender = null;
           for (RtpSender sender : peerConnection.getSenders()) {
-
-            if (sender != null && sender.track() != null && sender.track().kind().equals("audio")) {
+            if (sender == null) continue;
+            if (rtpSenderId != null) {
+              if (rtpSenderId.equals(sender.id())) audioSender = sender;
+            } else if (sender.track() != null && sender.track().kind().equals("audio")) {
               audioSender = sender;
             }
           }
-          if (audioSender != null) {
-            DtmfSender dtmfSender = audioSender.dtmf();
-            dtmfSender.insertDtmf(tone, duration, gap);
+          if (audioSender == null) {
+            resultError("sendDtmf", "sender not found", result);
+            break;
+          }
+          DtmfSender dtmfSender = audioSender.dtmf();
+          if (dtmfSender == null || !dtmfSender.insertDtmf(tone, duration, gap)) {
+            resultError("sendDtmf", "the sender cannot send DTMF", result);
+            break;
           }
           result.success("success");
         } else {

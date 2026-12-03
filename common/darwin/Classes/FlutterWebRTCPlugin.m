@@ -767,27 +767,47 @@ static void FlutterWebRTCApplyFieldTrials(void) {
     int duration = ((NSNumber*)argsMap[@"duration"]).intValue;
     int interToneGap = ((NSNumber*)argsMap[@"gap"]).intValue;
 
+    NSString* rtpSenderId = argsMap[@"rtpSenderId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
+      // The sender the caller names, whether or not it carries a track: a sender whose
+      // track was replaced with nil still sends RTP and can carry telephone events.
       RTCRtpSender* audioSender = nil;
-      for (RTCRtpSender* rtpSender in peerConnection.senders) {
-        if ([[[rtpSender track] kind] isEqualToString:@"audio"]) {
-          audioSender = rtpSender;
+      if (rtpSenderId != nil && rtpSenderId != (id)[NSNull null]) {
+        audioSender = [self getRtpSenderById:peerConnection Id:rtpSenderId];
+      } else {
+        for (RTCRtpSender* rtpSender in peerConnection.senders) {
+          if ([[[rtpSender track] kind] isEqualToString:@"audio"]) {
+            audioSender = rtpSender;
+          }
         }
       }
-      if (audioSender) {
-        NSOperationQueue* queue = [[NSOperationQueue alloc] init];
-        [queue addOperationWithBlock:^{
-          double durationMs = duration / 1000.0;
-          double interToneGapMs = interToneGap / 1000.0;
-          [audioSender.dtmfSender insertDtmf:(NSString*)tone
-                                    duration:(NSTimeInterval)durationMs
-                                interToneGap:(NSTimeInterval)interToneGapMs];
-          NSLog(@"DTMF Tone played ");
-        }];
+      if (audioSender == nil || !audioSender.dtmfSender.canInsertDtmf) {
+        result([FlutterError
+            errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
+                  message:audioSender == nil ? @"Error: sender not found!"
+                                             : @"Error: the sender cannot send DTMF!"
+                  details:nil]);
+        return;
       }
-
-      result(@{@"result" : @"success"});
+      NSString* method = call.method;
+      NSOperationQueue* queue = [[NSOperationQueue alloc] init];
+      [queue addOperationWithBlock:^{
+        double durationMs = duration / 1000.0;
+        double interToneGapMs = interToneGap / 1000.0;
+        BOOL inserted = [audioSender.dtmfSender insertDtmf:(NSString*)tone
+                                                  duration:(NSTimeInterval)durationMs
+                                              interToneGap:(NSTimeInterval)interToneGapMs];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (inserted) {
+            result(@{@"result" : @"success"});
+          } else {
+            result([FlutterError errorWithCode:[NSString stringWithFormat:@"%@Failed", method]
+                                       message:@"Error: the sender cannot send DTMF!"
+                                       details:nil]);
+          }
+        });
+      }];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
