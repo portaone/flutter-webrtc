@@ -83,10 +83,54 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* motifyH264ProfileLevelId(
 }
 @end
 
+// Chrome offers H.264 Baseline (42001f) before Constrained Baseline, and a media server that takes
+// the first H.264 profile of a publisher's offer forwards that profile to every subscriber.
+// VideoToolbox's factory announces Constrained Baseline and High only, so the answer rejects such a
+// stream, and a rejected first m-line of a bundled subscription takes the other streams with it.
+// Every Constrained Baseline entry is announced as Baseline too, on the same decoder.
+// Constrained Baseline as RFC 6184 spells it: profile_idc 0x42 with constraint_set1 set and the
+// reserved bits clear, whichever of the other constraint flags the decoder writes.
+static BOOL isConstrainedBaselineH264(NSString* profileLevelId) {
+  if (profileLevelId.length != 6) return NO;
+  unsigned int idc = 0, iop = 0;
+  if (![[NSScanner scannerWithString:[profileLevelId substringToIndex:2]] scanHexInt:&idc]) return NO;
+  if (![[NSScanner scannerWithString:[profileLevelId substringWithRange:NSMakeRange(2, 2)]]
+          scanHexInt:&iop]) return NO;
+  return idc == 0x42 && (iop & 0x40) != 0 && (iop & 0x0f) == 0;
+}
+
+// What makes two H.264 entries the same entry: the profile and level, and the packetization mode.
+static NSString* h264Key(NSDictionary<NSString*, NSString*>* parameters) {
+  NSString* mode = parameters[@"packetization-mode"] ?: @"0";
+  return [NSString stringWithFormat:@"%@/%@",
+                                    [parameters[@"profile-level-id"] lowercaseString] ?: @"", mode];
+}
+
+NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* withBaselineH264(
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* codecs) {
+  NSMutableArray* out = [NSMutableArray arrayWithArray:codecs];
+  NSMutableSet<NSString*>* announced = [NSMutableSet set];
+  for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in codecs) {
+    if ([info.name isEqualToString:kRTCVideoCodecH264Name]) [announced addObject:h264Key(info.parameters)];
+  }
+  for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in codecs) {
+    if (![info.name isEqualToString:kRTCVideoCodecH264Name]) continue;
+    NSString* hex = info.parameters[@"profile-level-id"];
+    if (!isConstrainedBaselineH264(hex)) continue;
+    NSMutableDictionary* params = [NSMutableDictionary dictionaryWithDictionary:info.parameters];
+    params[@"profile-level-id"] = [@"4200" stringByAppendingString:[[hex substringFromIndex:4] lowercaseString]];
+    NSString* key = h264Key(params);
+    if ([announced containsObject:key]) continue;
+    [announced addObject:key];
+    [out addObject:[[RTCVideoCodecInfo alloc] initWithName:kRTCVideoCodecH264Name parameters:params]];
+  }
+  return out;
+}
+
 @implementation VideoDecoderFactory
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>*)supportedCodecs {
   NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo)*>* codecs = [super supportedCodecs];
-  return motifyH264ProfileLevelId(codecs);
+  return withBaselineH264(motifyH264ProfileLevelId(codecs));
 }
 @end
 
@@ -767,27 +811,47 @@ static void FlutterWebRTCApplyFieldTrials(void) {
     int duration = ((NSNumber*)argsMap[@"duration"]).intValue;
     int interToneGap = ((NSNumber*)argsMap[@"gap"]).intValue;
 
+    NSString* rtpSenderId = argsMap[@"rtpSenderId"];
     RTCPeerConnection* peerConnection = self.peerConnections[peerConnectionId];
     if (peerConnection) {
+      // The sender the caller names, whether or not it carries a track: a sender whose
+      // track was replaced with nil still sends RTP and can carry telephone events.
       RTCRtpSender* audioSender = nil;
-      for (RTCRtpSender* rtpSender in peerConnection.senders) {
-        if ([[[rtpSender track] kind] isEqualToString:@"audio"]) {
-          audioSender = rtpSender;
+      if (rtpSenderId != nil && rtpSenderId != (id)[NSNull null]) {
+        audioSender = [self getRtpSenderById:peerConnection Id:rtpSenderId];
+      } else {
+        for (RTCRtpSender* rtpSender in peerConnection.senders) {
+          if ([[[rtpSender track] kind] isEqualToString:@"audio"]) {
+            audioSender = rtpSender;
+          }
         }
       }
-      if (audioSender) {
-        NSOperationQueue* queue = [[NSOperationQueue alloc] init];
-        [queue addOperationWithBlock:^{
-          double durationMs = duration / 1000.0;
-          double interToneGapMs = interToneGap / 1000.0;
-          [audioSender.dtmfSender insertDtmf:(NSString*)tone
-                                    duration:(NSTimeInterval)durationMs
-                                interToneGap:(NSTimeInterval)interToneGapMs];
-          NSLog(@"DTMF Tone played ");
-        }];
+      if (audioSender == nil || !audioSender.dtmfSender.canInsertDtmf) {
+        result([FlutterError
+            errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
+                  message:audioSender == nil ? @"Error: sender not found!"
+                                             : @"Error: the sender cannot send DTMF!"
+                  details:nil]);
+        return;
       }
-
-      result(@{@"result" : @"success"});
+      NSString* method = call.method;
+      NSOperationQueue* queue = [[NSOperationQueue alloc] init];
+      [queue addOperationWithBlock:^{
+        double durationMs = duration / 1000.0;
+        double interToneGapMs = interToneGap / 1000.0;
+        BOOL inserted = [audioSender.dtmfSender insertDtmf:(NSString*)tone
+                                                  duration:(NSTimeInterval)durationMs
+                                              interToneGap:(NSTimeInterval)interToneGapMs];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (inserted) {
+            result(@{@"result" : @"success"});
+          } else {
+            result([FlutterError errorWithCode:[NSString stringWithFormat:@"%@Failed", method]
+                                       message:@"Error: the sender cannot send DTMF!"
+                                       details:nil]);
+          }
+        });
+      }];
     } else {
       result([FlutterError
           errorWithCode:[NSString stringWithFormat:@"%@Failed", call.method]
@@ -1325,8 +1389,17 @@ static void FlutterWebRTCApplyFieldTrials(void) {
     _speakerOn = enable.boolValue;
     _speakerOnButPreferBluetooth = NO;
     if (self.audioSessionManagementEnabled) {
-      [AudioUtils setSpeakerphoneOn:_speakerOn];
-      postEvent(self.eventSink, @{@"event" : @"onDeviceChange"});
+      // The session answers only after the route has moved; done on the main thread that freezes
+      // the UI for the whole switch. The reply is sent once the switch is done, as before.
+      BOOL speakerOn = _speakerOn;
+      dispatch_async([AudioUtils sessionQueue], ^{
+        [AudioUtils setSpeakerphoneOn:speakerOn];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          postEvent(self.eventSink, @{@"event" : @"onDeviceChange"});
+          result(nil);
+        });
+      });
+      return;
     }
     result(nil);
   }
@@ -1338,15 +1411,71 @@ static void FlutterWebRTCApplyFieldTrials(void) {
     _speakerOn = YES;
     _speakerOnButPreferBluetooth = YES;
     if (self.audioSessionManagementEnabled) {
-      [AudioUtils setSpeakerphoneOnButPreferBluetooth];
+      dispatch_async([AudioUtils sessionQueue], ^{
+        [AudioUtils setSpeakerphoneOnButPreferBluetooth];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          result(nil);
+        });
+      });
+      return;
     }
     result(nil);
+  }
+  else if([@"setUseManualAudio" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    NSNumber* value = argsMap[@"value"];
+    BOOL manual = value.boolValue;
+    // In order with the route changes: one that was asked for first has to be applied first.
+    dispatch_async([AudioUtils sessionQueue], ^{
+      [AudioUtils setUseManualAudio:manual];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
+      });
+    });
+  }
+  else if([@"setIsAudioEnabled" isEqualToString:call.method]) {
+    NSDictionary* argsMap = call.arguments;
+    NSNumber* value = argsMap[@"value"];
+    BOOL enabled = value.boolValue;
+    // In order with the route changes: one that was asked for first has to be applied first.
+    dispatch_async([AudioUtils sessionQueue], ^{
+      [AudioUtils setIsAudioEnabled:enabled];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
+      });
+    });
+  }
+  else if([@"audioSessionDidActivate" isEqualToString:call.method]) {
+    // In order with the route changes: one that was asked for first has to be applied first.
+    dispatch_async([AudioUtils sessionQueue], ^{
+      [AudioUtils audioSessionDidActivate];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
+      });
+    });
+  }
+  else if([@"audioSessionDidDeactivate" isEqualToString:call.method]) {
+    // In order with the route changes: one that was asked for first has to be applied first.
+    dispatch_async([AudioUtils sessionQueue], ^{
+      [AudioUtils audioSessionDidDeactivate];
+      dispatch_async(dispatch_get_main_queue(), ^{
+        result(nil);
+      });
+    });
   }
   else if([@"setAppleAudioConfiguration" isEqualToString:call.method]) {
     NSDictionary* argsMap = call.arguments;
     NSDictionary* configuration = argsMap[@"configuration"];
     if (self.audioSessionManagementEnabled) {
-      [AudioUtils setAppleAudioConfiguration:configuration];
+      // A mode or category change re-routes too; same queue, so it keeps its order with the
+      // speakerphone calls around it.
+      dispatch_async([AudioUtils sessionQueue], ^{
+        [AudioUtils setAppleAudioConfiguration:configuration];
+        dispatch_async(dispatch_get_main_queue(), ^{
+          result(nil);
+        });
+      });
+      return;
     }
     result(nil);
   }
@@ -1852,6 +1981,43 @@ static void FlutterWebRTCApplyFieldTrials(void) {
                                                 details:nil]);
                 }
 #endif
+    } else if ([@"restartAudio" isEqualToString:call.method]) {
+      // Restarts the AVAudioEngine ADM, typically after hold/unhold or audio session interruption.
+      // RTCAudioSession.isAudioEnabled / audioSessionDidActivate only control the legacy CoreAudio AudioUnit ADM.
+      // RTCAudioDeviceModuleTypeAudioEngine requires direct ADM start calls to resume both playout and recording.
+      RTCAudioDeviceModule* adm = _peerConnectionFactory.audioDeviceModule;
+      if (adm == nil) {
+        // Every call below would answer zero on nil, which reads as a restart
+        // that worked, so refuse here instead of reporting a silent success.
+        result([FlutterError errorWithCode:@"restartAudio failed"
+                                  message:@"no audio device module: initialize the plugin first"
+                                  details:nil]);
+        return;
+      }
+      dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+        // Explicitly stop before restart to clear ADM internal state.
+        // When AVAudioSession is deactivated by CallKit, AVAudioEngine stops via
+        // AVAudioSessionInterruptionNotification while ADM internal state still reports
+        // running. initAndStartRecording would then short-circuit ("already started")
+        // and return 0 without actually restarting the engine.
+        [adm stopPlayout];
+        [adm stopRecording];
+        NSInteger recordResult = [adm initAndStartRecording];
+        NSInteger playResult = [adm startPlayout];
+        // startPlayout returns -1 when playout is already running (not an error).
+        BOOL success = (recordResult == 0) && (playResult == 0 || playResult == -1);
+        dispatch_async(dispatch_get_main_queue(), ^{
+          if (success) {
+            result(nil);
+          } else {
+            result([FlutterError
+                errorWithCode:@"restartAudio failed"
+                      message:[NSString stringWithFormat:@"record=%ld play=%ld",
+                                                         (long)recordResult, (long)playResult]
+                      details:nil]);
+          }
+        });
+      });
     } else if ([@"startLocalRecording" isEqualToString:call.method]) {
       RTCAudioDeviceModule* adm = _peerConnectionFactory.audioDeviceModule;
       // Run on background queue
@@ -1999,7 +2165,12 @@ static void FlutterWebRTCApplyFieldTrials(void) {
   if (!self.audioSessionManagementEnabled) {
     return;
   }
-  [AudioUtils ensureAudioSessionWithRecording:[self hasLocalAudioTrack]];
+  // Its callers go on to use the session, so it stays synchronous; through the queue it runs
+  // after a change that was asked for earlier and is still under way.
+  BOOL recording = [self hasLocalAudioTrack];
+  dispatch_sync([AudioUtils sessionQueue], ^{
+    [AudioUtils ensureAudioSessionWithRecording:recording];
+  });
 #endif
 }
 
@@ -2021,7 +2192,11 @@ static void FlutterWebRTCApplyFieldTrials(void) {
     return;
   }
   if (![self hasLocalAudioTrack] && ![self hasOpenPeerConnection]) {
-    [AudioUtils deactiveRtcAudioSession];
+    // After any change still queued: one applied to a session already deactivated would be lost
+    // or would configure the next call's session too late.
+    dispatch_sync([AudioUtils sessionQueue], ^{
+      [AudioUtils deactiveRtcAudioSession];
+    });
   }
 #endif
 }
@@ -2188,13 +2363,37 @@ static void FlutterWebRTCApplyFieldTrials(void) {
     urls = (NSArray*)json[@"urls"];
   }
 
-  if (json[@"username"] != nil || json[@"credential"] != nil) {
-    return [[RTCIceServer alloc] initWithURLStrings:urls
-                                           username:json[@"username"]
-                                         credential:json[@"credential"]];
+  // `tlsCertPolicy` is libwebrtc's certificate policy for a `turns:` server: `secure` verifies
+  // the server's certificate, `insecure_no_check` skips that check, for a TURN server whose
+  // certificate the device cannot verify, such as a self-signed one. It is not a W3C member and
+  // browsers do not read it. Absent, null, unrecognised or not a string, verification stays on.
+  RTCTlsCertPolicy tlsCertPolicy = RTCTlsCertPolicySecure;
+  id tlsCertPolicyValue = json[@"tlsCertPolicy"];
+  if ([tlsCertPolicyValue isKindOfClass:[NSString class]]) {
+    if ([tlsCertPolicyValue isEqualToString:@"insecure_no_check"]) {
+      NSLog(@"tlsCertPolicy insecure_no_check: the TURN certificate is not verified for %@", urls);
+      tlsCertPolicy = RTCTlsCertPolicyInsecureNoCheck;
+    } else if (![tlsCertPolicyValue isEqualToString:@"secure"]) {
+      NSLog(@"unknown tlsCertPolicy '%@', keeping verification on", tlsCertPolicyValue);
+    }
+  } else if (tlsCertPolicyValue != nil && tlsCertPolicyValue != [NSNull null]) {
+    NSLog(@"tlsCertPolicy is not a string, keeping verification on");
   }
 
-  return [[RTCIceServer alloc] initWithURLStrings:urls];
+  // A null from Dart arrives as NSNull, which RTCIceServer cannot take as a credential. Each
+  // of the two is applied on its own, as before; anything that is not a string is dropped.
+  id usernameValue = json[@"username"];
+  id credentialValue = json[@"credential"];
+  NSString* username = [usernameValue isKindOfClass:[NSString class]] ? usernameValue : nil;
+  NSString* credential = [credentialValue isKindOfClass:[NSString class]] ? credentialValue : nil;
+  if ((username == nil && usernameValue != nil && usernameValue != [NSNull null]) ||
+      (credential == nil && credentialValue != nil && credentialValue != [NSNull null])) {
+    NSLog(@"username and credential must be strings, ignoring a value that is not");
+  }
+  return [[RTCIceServer alloc] initWithURLStrings:urls
+                                         username:username
+                                       credential:credential
+                                    tlsCertPolicy:tlsCertPolicy];
 }
 
 - (nonnull RTCConfiguration*)RTCConfiguration:(id)json {
