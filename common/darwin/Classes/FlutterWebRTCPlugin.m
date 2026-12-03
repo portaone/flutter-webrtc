@@ -83,10 +83,54 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* motifyH264ProfileLevelId(
 }
 @end
 
+// Chrome offers H.264 Baseline (42001f) before Constrained Baseline, and a media server that takes
+// the first H.264 profile of a publisher's offer forwards that profile to every subscriber.
+// VideoToolbox's factory announces Constrained Baseline and High only, so the answer rejects such a
+// stream, and a rejected first m-line of a bundled subscription takes the other streams with it.
+// Every Constrained Baseline entry is announced as Baseline too, on the same decoder.
+// Constrained Baseline as RFC 6184 spells it: profile_idc 0x42 with constraint_set1 set and the
+// reserved bits clear, whichever of the other constraint flags the decoder writes.
+static BOOL isConstrainedBaselineH264(NSString* profileLevelId) {
+  if (profileLevelId.length != 6) return NO;
+  unsigned int idc = 0, iop = 0;
+  if (![[NSScanner scannerWithString:[profileLevelId substringToIndex:2]] scanHexInt:&idc]) return NO;
+  if (![[NSScanner scannerWithString:[profileLevelId substringWithRange:NSMakeRange(2, 2)]]
+          scanHexInt:&iop]) return NO;
+  return idc == 0x42 && (iop & 0x40) != 0 && (iop & 0x0f) == 0;
+}
+
+// What makes two H.264 entries the same entry: the profile and level, and the packetization mode.
+static NSString* h264Key(NSDictionary<NSString*, NSString*>* parameters) {
+  NSString* mode = parameters[@"packetization-mode"] ?: @"0";
+  return [NSString stringWithFormat:@"%@/%@",
+                                    [parameters[@"profile-level-id"] lowercaseString] ?: @"", mode];
+}
+
+NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* withBaselineH264(
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* codecs) {
+  NSMutableArray* out = [NSMutableArray arrayWithArray:codecs];
+  NSMutableSet<NSString*>* announced = [NSMutableSet set];
+  for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in codecs) {
+    if ([info.name isEqualToString:kRTCVideoCodecH264Name]) [announced addObject:h264Key(info.parameters)];
+  }
+  for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in codecs) {
+    if (![info.name isEqualToString:kRTCVideoCodecH264Name]) continue;
+    NSString* hex = info.parameters[@"profile-level-id"];
+    if (!isConstrainedBaselineH264(hex)) continue;
+    NSMutableDictionary* params = [NSMutableDictionary dictionaryWithDictionary:info.parameters];
+    params[@"profile-level-id"] = [@"4200" stringByAppendingString:[[hex substringFromIndex:4] lowercaseString]];
+    NSString* key = h264Key(params);
+    if ([announced containsObject:key]) continue;
+    [announced addObject:key];
+    [out addObject:[[RTCVideoCodecInfo alloc] initWithName:kRTCVideoCodecH264Name parameters:params]];
+  }
+  return out;
+}
+
 @implementation VideoDecoderFactory
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>*)supportedCodecs {
   NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo)*>* codecs = [super supportedCodecs];
-  return motifyH264ProfileLevelId(codecs);
+  return withBaselineH264(motifyH264ProfileLevelId(codecs));
 }
 @end
 
