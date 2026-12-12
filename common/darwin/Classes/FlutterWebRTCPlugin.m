@@ -324,6 +324,40 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
   gAudioDeviceModuleObserver = observer;
 }
 
+// -1: never set (the engine follows WebRTC alone); 0/1: the embedder's last word.
+static int gEngineAvailable = -1;
+
+static dispatch_queue_t EngineAvailabilityQueue(void) {
+  static dispatch_queue_t queue;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    queue = dispatch_queue_create("flutter_webrtc.engine_availability", DISPATCH_QUEUE_SERIAL);
+  });
+  return queue;
+}
+
+static void ApplyEngineAvailability(RTCAudioDeviceModule* adm, BOOL available, NSString* why) {
+  if (adm == nil) return;
+  dispatch_async(EngineAvailabilityQueue(), ^{
+    RTCAudioEngineAvailability availability = {available, available};
+    NSInteger result = [adm setEngineAvailability:availability];
+    if (result != 0) {
+      NSLog(@"FlutterWebRTCPlugin: setEngineAvailability %d (%@) failed: %ld", available, why, (long)result);
+    }
+  });
+}
+
++ (void)setEngineAvailable:(BOOL)available {
+  // Every engine's factory has an engine of its own. Queued under the lock, so the engines get
+  // the values in the order they were set.
+  @synchronized([FlutterWebRTCPlugin class]) {
+    gEngineAvailable = available ? 1 : 0;
+    for (FlutterWebRTCPlugin* instance in instancesByMessenger.objectEnumerator) {
+      ApplyEngineAvailability(instance.peerConnectionFactory.audioDeviceModule, available, @"embedder");
+    }
+  }
+}
+
 - (BOOL)audioSessionManagementEnabled {
   return gAudioSessionManagementEnabled;
 }
@@ -578,6 +612,12 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
         // when one is registered, leaving default behavior unchanged otherwise.
         if (gAudioDeviceModuleObserver != nil) {
             _peerConnectionFactory.audioDeviceModule.observer = gAudioDeviceModuleObserver;
+        }
+        @synchronized([FlutterWebRTCPlugin class]) {
+          if (gEngineAvailable >= 0) {
+            ApplyEngineAvailability(_peerConnectionFactory.audioDeviceModule, gEngineAvailable == 1,
+                                    @"pending at factory creation");
+          }
         }
 
 #if TARGET_OS_OSX
@@ -2287,6 +2327,10 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
 
 - (void)ensureAudioSession {
 #if TARGET_OS_IPHONE
+  if (gEngineAvailable >= 0) {
+    // An embedder owns the session (CallKit): its category and activation are not ours to set.
+    return;
+  }
   if (!self.audioSessionManagementEnabled) {
     return;
   }
@@ -2313,6 +2357,10 @@ static BOOL FlutterWebRTCRejectClosedPeerConnection(RTCPeerConnection* peerConne
 
 - (void)deactiveRtcAudioSession {
 #if TARGET_OS_IPHONE
+  if (gEngineAvailable >= 0) {
+    // An embedder owns the session (CallKit): it is deactivated by its owner, not by WebRTC.
+    return;
+  }
   if (!self.audioSessionManagementEnabled) {
     return;
   }
