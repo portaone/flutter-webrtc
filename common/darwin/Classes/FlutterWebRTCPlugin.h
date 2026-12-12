@@ -79,6 +79,13 @@ typedef void (^CapturerStopHandler)(CompletionHandler _Nonnull handler);
 /// slot; when unset, the plugin's default observer behavior is unchanged.
 + (void)setAudioDeviceModuleObserver:(id<RTCAudioDeviceModuleDelegate> _Nullable)observer;
 
+/// Open or shut the audio engine (RTCAudioDeviceModule setEngineAvailability, input and output
+/// together) of every factory, for an embedder that owns the audio session, such as a CallKit
+/// integration. A factory created later gets the last value right after it is created; applied
+/// in order on one serial queue, off the caller's thread (the call blocks on WebRTC's worker
+/// thread).
++ (void)setEngineAvailable:(BOOL)available;
+
 @property(nonatomic) BOOL _usingFrontCamera;
 @property(nonatomic) NSInteger _lastTargetWidth;
 @property(nonatomic) NSInteger _lastTargetHeight;
