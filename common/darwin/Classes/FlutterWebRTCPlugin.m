@@ -127,10 +127,33 @@ NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* withBaselineH264(
   return out;
 }
 
+// A SIP leg's stream reaches a Janus VideoRoom subscriber with no fmtp at all, which means
+// packetization-mode 0 (single NAL unit), while VideoToolbox's factory announces mode 1 only, so
+// the answer rejected such a stream. Every H.264 entry is announced in mode 0 too: the depacketizer
+// of mode 1 takes single NAL unit packets as they are.
+NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* withPacketizationModeZeroH264(
+    NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>* codecs) {
+  NSMutableArray* out = [NSMutableArray arrayWithArray:codecs];
+  NSMutableSet<NSString*>* announced = [NSMutableSet set];
+  for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in codecs) {
+    if ([info.name isEqualToString:kRTCVideoCodecH264Name]) [announced addObject:h264Key(info.parameters)];
+  }
+  for (RTC_OBJC_TYPE(RTCVideoCodecInfo)* info in codecs) {
+    if (![info.name isEqualToString:kRTCVideoCodecH264Name]) continue;
+    NSMutableDictionary* params = [NSMutableDictionary dictionaryWithDictionary:info.parameters];
+    params[@"packetization-mode"] = @"0";
+    NSString* key = h264Key(params);
+    if ([announced containsObject:key]) continue;
+    [announced addObject:key];
+    [out addObject:[[RTCVideoCodecInfo alloc] initWithName:kRTCVideoCodecH264Name parameters:params]];
+  }
+  return out;
+}
+
 @implementation VideoDecoderFactory
 - (NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo) *>*)supportedCodecs {
   NSArray<RTC_OBJC_TYPE(RTCVideoCodecInfo)*>* codecs = [super supportedCodecs];
-  return withBaselineH264(motifyH264ProfileLevelId(codecs));
+  return withPacketizationModeZeroH264(withBaselineH264(motifyH264ProfileLevelId(codecs)));
 }
 @end
 
